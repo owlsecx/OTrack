@@ -1,0 +1,12 @@
+#!/usr/bin/env xdg-open
+
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OTrack
+Comment=Defensive diagnostics: DNS, traceroute, and a route card
+Exec=OTrack
+Icon=/usr/share/icons/Owl.png
+Terminal=true
+Categories=ORecon;
+StartupNotify=true
