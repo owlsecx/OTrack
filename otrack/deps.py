@@ -48,3 +48,4 @@ try:
     HAVE_REQUESTS = True
 except ImportError:
     HAVE_REQUESTS = False
+    _req = None
