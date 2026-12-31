@@ -1,22 +1,28 @@
-
-
-from .deps import Path, ThreadPoolExecutor, as_completed, datetime, http, ipaddress, os, platform, re, socket, ssl, subprocess
-from .banner import banner
-from .constants_app import MAX_PORTS, MAX_PTR, MAX_SWEEP, MAX_THREADS, TOOL, VERSION
-from .input_helpers import _ask, _back, _clean_port, _clean_target, _host_from_input, _http_request_target, _parse_ports, _route_target, _valid_host
-from .network_helpers import _check_port, _geo_ip, _get_public_ip, _is_ipv4, _net_type, _print_route_card, _reverse_dns, _run, _service_name, iter_hosts, network_facts, route_card
+from .deps import Path, ThreadPoolExecutor, as_completed, datetime, http, ipaddress, os, platform, re, shutil, socket, ssl, subprocess, timezone, urllib
+from .constants_app import MAX_PTR, MAX_SWEEP, MAX_THREADS, TOOL, VERSION
+from .input_helpers import _http_request_target, _route_target
+from .lookups import NO_PTR, geo_ip, reverse_dns, reverse_many, tls_facts, whois
+from .network_helpers import _check_port, _get_public_ip, _is_ipv4, _net_type, _print_route_card, _run, _service_name, iter_hosts, local_address, neighbours, network_facts, route_card
 from .results import RB, rb_print
-from .save_dialog import _pause_save
-from .ui import C, SEP, _err, _head, _hit, _info, _ok, _warn, color
+from .ui import C, SEP, _err, _head, _hit, _info, _ok, _warn, color, printable
+
+
+class cancelling_pool(ThreadPoolExecutor):
+    """Thread pool that drops the waiting jobs when Ctrl+C is pressed."""
+
+    def __init__(self, workers):
+        super().__init__(max_workers=workers)
+
+    def __exit__(self, kind, value, trace):
+        self.shutdown(wait=kind is None, cancel_futures=kind is not None)
+        return False
+
 
 # ════════════════════════════════════════════════════════════════
 #  MODULE 1 — PUBLIC IP + GEO
 # ════════════════════════════════════════════════════════════════
 
 def action_public_ip():
-    RB.clear()
-    RB.set_module("public_ip")
-    banner()
     _head("YOUR PUBLIC IP ADDRESS", C.YELLOW)
 
     _info("Fetching public IP address …")
@@ -25,11 +31,11 @@ def action_public_ip():
 
     if ip == "Unreachable":
         _err("Could not reach any IP lookup service.")
-        rb_print("Public IP : UNREACHABLE")
+        return False
     else:
         _hit("Public IP",   ip,  C.GREEN)
         _hit("Via",         src, C.DIM)
-        rdns = _reverse_dns(ip)
+        rdns = reverse_dns(ip)
         _hit("Reverse DNS", rdns, C.CYAN)
         rb_print(f"Public IP   : {ip}")
         rb_print(f"Via         : {src}")
@@ -41,31 +47,17 @@ def action_public_ip():
         # GeoIP
         print()
         _info("Fetching GeoIP information …")
-        geo = _geo_ip(ip)
-        if geo and "country_name" in geo:
+        geo = geo_ip(ip)
+        if geo:
             _head("GEO LOCATION", C.CYAN)
-            geo_fields = [
-                ("Country",   geo.get("country_name", "–")),
-                ("Region",    geo.get("region",        "–")),
-                ("City",      geo.get("city",          "–")),
-                ("Postal",    geo.get("postal",        "–")),
-                ("Latitude",  str(geo.get("latitude",  "–"))),
-                ("Longitude", str(geo.get("longitude", "–"))),
-                ("ISP / Org", geo.get("org",           "–")),
-                ("ASN",       geo.get("asn",           "–")),
-                ("Timezone",  geo.get("timezone",      "–")),
-                ("Currency",  geo.get("currency_name", "–")),
-            ]
-            for lbl, val in geo_fields:
+            for lbl, val in geo.items():
                 _hit(lbl, val, C.WHITE)
                 rb_print(f"{lbl:<14}: {val}")
-            RB.set_data("geo", dict(geo_fields))
+            RB.set_data("geo", geo)
         else:
             _warn("GeoIP service unavailable.")
 
-    print()
-    print(SEP)
-    _pause_save("public_ip")
+    return True
 
 
 # ════════════════════════════════════════════════════════════════
@@ -73,9 +65,6 @@ def action_public_ip():
 # ════════════════════════════════════════════════════════════════
 
 def action_local_info():
-    RB.clear()
-    RB.set_module("local_info")
-    banner()
     _head("LOCAL SYSTEM & NETWORK INFO", C.YELLOW)
 
     # ── System ────────────────────────────────────────────────
@@ -98,35 +87,42 @@ def action_local_info():
     # ── Network Interfaces ────────────────────────────────────
     _head("NETWORK INTERFACES", C.CYAN)
     iface_out = _run(["ip", "addr", "show"])
+    interfaces, servers = {}, []
     if iface_out:
         current = None
         for line in iface_out.splitlines():
             stripped = line.strip()
             if re.match(r"^\d+:", line):
                 # Interface line
-                iface_match = re.match(r"^\d+:\s+(\S+):", line)
+                iface_match = re.match(r"^\d+:\s+([^:@\s]+)", line)
                 current = iface_match.group(1) if iface_match else "?"
-                state   = "UP" if "UP" in line else "DOWN"
+                flags   = re.search(r"<([^>]*)>", line)
+                # UP alone means enabled; LOWER_UP that a cable or network is there
+                state   = "UP" if flags and "LOWER_UP" in flags[1].split(",") else "DOWN"
                 s_col   = C.GREEN if state == "UP" else C.RED
                 print()
                 print(f"  {color(current, C.WHITE + C.BOLD)}  "
                       f"{color(f'[{state}]', s_col)}")
                 rb_print(f"\n  [{state}] {current}")
+                interfaces[current] = {"state": state, "mac": "", "addresses": []}
             elif "inet " in stripped:
                 ip_cidr = stripped.split()[1]
                 ip_only = ip_cidr.split("/")[0]
-                rdns    = _reverse_dns(ip_only)
+                rdns    = reverse_dns(ip_only)
                 _hit("  IPv4",   ip_cidr, C.GREEN)
+                interfaces[current]["addresses"].append(ip_cidr)
                 _hit("  PTR",    rdns,    C.DIM)
                 rb_print(f"    IPv4: {ip_cidr}   PTR: {rdns}")
             elif "inet6" in stripped:
                 ip6 = stripped.split()[1]
                 _hit("  IPv6", ip6, C.BLUE)
+                interfaces[current]["addresses"].append(ip6)
                 rb_print(f"    IPv6: {ip6}")
             elif "link/" in stripped:
                 parts = stripped.split()
                 mac   = parts[1] if len(parts) > 1 else "–"
                 _hit("  MAC", mac, C.MAGENTA)
+                interfaces[current]["mac"] = mac
                 rb_print(f"    MAC : {mac}")
     else:
         _warn("ip command not available — trying fallback.")
@@ -134,7 +130,7 @@ def action_local_info():
             addrs = socket.getaddrinfo(socket.gethostname(), None)
             ips   = sorted({a[4][0] for a in addrs if ":" not in a[4][0]})
             for ip in ips:
-                _hit(ip, _reverse_dns(ip), C.GREEN)
+                _hit(ip, reverse_dns(ip), C.GREEN)
         except Exception:
             _err("Could not enumerate local interfaces.")
 
@@ -143,7 +139,7 @@ def action_local_info():
     gw = _run(["ip", "route", "show"])
     if gw:
         for line in gw.splitlines()[:12]:
-            _hit("Route", line.strip()[:65], C.WHITE)
+            _hit("Route", line.strip(), C.WHITE)
             rb_print(f"Route: {line.strip()}")
     else:
         gw = _run(["netstat", "-nr"])
@@ -162,6 +158,7 @@ def action_local_info():
                 if len(parts) >= 2:
                     _hit("Nameserver", parts[1], C.CYAN)
                     rb_print(f"Nameserver: {parts[1]}")
+                    servers.append(parts[1])
             elif ls.startswith("search"):
                 _hit("Search",    " ".join(ls.split()[1:]), C.DIM)
             elif ls.startswith("domain"):
@@ -173,48 +170,31 @@ def action_local_info():
 
     # ── ARP Table ─────────────────────────────────────────────
     _head("ARP TABLE", C.CYAN)
-    arp = _run(["arp", "-n"])
-    if not arp:
-        arp = _run(["ip", "neigh", "show"])
-    if arp:
-        for line in arp.splitlines()[1:15]:
-            parts = line.split()
-            if len(parts) >= 3:
-                _hit(parts[0], parts[2], C.CYAN)
-                rb_print(f"ARP: {parts[0]} → {parts[2]}")
-    else:
-        _info("ARP table unavailable.")
-
-    print()
-    print(SEP)
-    _pause_save("local_info")
+    table = neighbours()
+    for address, mac, iface, state in table[:40]:
+        _hit(address, f"{mac}  {iface}  {state}", C.CYAN)
+        rb_print(f"ARP: {address} → {mac}  {iface}  {state}")
+    if not table:
+        _info("No neighbours known.")
+    RB.set_data("system", dict(sys_fields))
+    RB.set_data("interfaces", interfaces)
+    RB.set_data("routes", gw.splitlines())
+    RB.set_data("nameservers", servers)
+    RB.set_data("neighbours", [dict(zip(("address", "mac", "interface", "state"), x)) for x in table])
+    return True
 
 
 def _uptime() -> str:
-    try:
-        ut = _run(["uptime", "-p"])
-        return ut if ut else "–"
-    except Exception:
-        return "–"
+    return _run(["uptime", "-p"]) or "–"
 
 
 # ════════════════════════════════════════════════════════════════
 #  MODULE 3 — DNS LOOKUP (A/AAAA/MX/NS/TXT/CNAME/SOA)
 # ════════════════════════════════════════════════════════════════
 
-def action_dns():
-    RB.clear()
-    RB.set_module("dns_lookup")
-    banner()
+def action_dns(host):
     _head("DNS LOOKUP", C.YELLOW)
 
-    try:
-        raw  = _ask("Domain or hostname")
-        host = _valid_host(raw)
-    except ValueError as e:
-        _err(str(e))
-        _back()
-        return
 
     print()
     _info(f"Resolving  {color(host, C.WHITE)} …")
@@ -222,102 +202,74 @@ def action_dns():
 
     # ── A / AAAA ──────────────────────────────────────────────
     _head("A  /  AAAA  RECORDS", C.CYAN)
+    ips4, ips6, problem = [], [], ""
     try:
         results = socket.getaddrinfo(host, None)
         ips4 = sorted({r[4][0] for r in results if r[0] == socket.AF_INET})
         ips6 = sorted({r[4][0] for r in results if r[0] == socket.AF_INET6})
-        all_ips = ips4 + ips6
-
-        for ip in ips4:
-            _hit("A    ", ip, C.GREEN)
-            rb_print(f"A     : {ip}")
-        for ip in ips6:
-            _hit("AAAA ", ip, C.BLUE)
-            rb_print(f"AAAA  : {ip}")
-
-        RB.set_data("a_records",    ips4)
-        RB.set_data("aaaa_records", ips6)
-    except Exception as e:
-        _err(f"DNS resolution failed: {e}")
-        _back()
-        return
+    except (OSError, UnicodeError) as e:
+        problem = getattr(e, "strerror", None) or str(e)
+        _info(f"No address: {problem}")
+        rb_print(f"A/AAAA : none ({problem})")
+    for ip in ips4:
+        _hit("A    ", ip, C.GREEN)
+        rb_print(f"A     : {ip}")
+    for ip in ips6:
+        _hit("AAAA ", ip, C.BLUE)
+        rb_print(f"AAAA  : {ip}")
+    RB.set_data("target",       host)
+    RB.set_data("a_records",    ips4)
+    RB.set_data("aaaa_records", ips6)
 
     # ── PTR ───────────────────────────────────────────────────
-    _head("REVERSE DNS  (PTR)", C.CYAN)
-    for ip in ips4[:8]:
-        rdns = _reverse_dns(ip)
-        _hit(ip, rdns, C.DIM)
-        rb_print(f"PTR   {ip:<18}: {rdns}")
+    if ips4:
+        _head("REVERSE DNS  (PTR)", C.CYAN)
+        for ip, rdns in reverse_many(ips4[:8]).items():
+            _hit(ip, rdns, C.DIM)
+            rb_print(f"PTR   {ip:<18}: {rdns}")
 
     # ── Additional record types via dig ──────────────────────
-    dig_available = bool(_run(["which", "dig"]))
+    tool = "dig" if shutil.which("dig") else "host" if shutil.which("host") else ""
+    if not tool:
+        _warn("Neither dig nor host is installed: no other record types (package dnsutils)")
+    found_any = bool(ips4 or ips6)
 
     for rtype, col_ in [("MX",    C.ORANGE),
                          ("NS",    C.CYAN),
                          ("TXT",   C.DIM),
                          ("CNAME", C.MAGENTA),
                          ("SOA",   C.YELLOW)]:
-        if dig_available:
-            recs = _run(["dig", "+short", rtype, host])
-        else:
+        if tool == "dig":
+            recs = _run(["dig", "+short", "+time=3", "+tries=2", rtype, host])
+            # messages about a failed question start with a semicolon
+            lines = [printable(l.strip()) for l in recs.splitlines() if l.strip() and not l.startswith(";")]
+        elif tool:
             recs = _run(["host", "-t", rtype, host])
-
-        if not recs:
-            continue
-        lines = [l for l in recs.splitlines() if l.strip()]
+            lines = [printable(l.strip()) for l in recs.splitlines()
+                     if l.startswith(host) and not re.search(r"has no |not found", l)]
+        else:
+            break
         if not lines:
             continue
-
+        found_any = True
         _head(f"{rtype} RECORDS", C.CYAN)
-        for line in lines[:10]:
-            _hit(rtype, line.strip()[:72], col_)
-            rb_print(f"{rtype:<8}: {line.strip()}")
+        for line in lines:
+            _hit(rtype, line, col_)
+            rb_print(f"{rtype:<8}: {line}")
         RB.set_data(rtype.lower(), lines)
+    if not found_any:
+        _err(f"No records found for {host}")
+        return False
 
-    print()
-    print(SEP)
-    _pause_save("dns_lookup")
+    return True
 
 
 # ════════════════════════════════════════════════════════════════
 #  MODULE 4 — TCP PORT SCANNER  (multi-threaded)
 # ════════════════════════════════════════════════════════════════
 
-def action_ports():
-    RB.clear()
-    RB.set_module("port_scan")
-    banner()
+def action_ports(host, ports, timeout=1.5):
     _head("TCP PORT SCANNER", C.YELLOW)
-
-    try:
-        raw  = _ask("Target hostname or IP")
-        host = _valid_host(raw)
-    except ValueError as e:
-        _err(str(e))
-        _back()
-        return
-
-    print()
-    print(color("  Port syntax examples:", C.DIM))
-    print(color("    22,80,443            — specific ports",          C.DIM))
-    print(color("    1-1024               — range",                   C.DIM))
-    print(color("    80,443,8000-9000     — mixed",                   C.DIM))
-    print(color(f"   Maximum: {MAX_PORTS} ports per scan", C.DIM))
-    print()
-
-    try:
-        ports_raw = _ask("Ports")
-        ports     = _parse_ports(ports_raw)
-    except ValueError as e:
-        _err(str(e))
-        _back()
-        return
-
-    try:
-        timeout = float(_ask("Timeout per port (seconds)", default="1.5"))
-        timeout = max(0.2, min(timeout, 15.0))
-    except ValueError:
-        timeout = 1.5
 
     threads = min(MAX_THREADS, len(ports), 200)
 
@@ -333,13 +285,16 @@ def action_ports():
     rb_print("")
 
     results = []
-    with ThreadPoolExecutor(max_workers=threads) as ex:
+    try:
+        socket.getaddrinfo(host, None)
+    except OSError as e:
+        _err(f"Cannot resolve: {host} ({e.strerror})")
+        return False
+    with cancelling_pool(threads) as ex:
         fts = {ex.submit(_check_port, host, p, timeout): p for p in ports}
-        done = 0
         for future in as_completed(fts):
             port, status = future.result()
             results.append((port, status))
-            done += 1
             if status == "OPEN":
                 svc = _service_name(port)
                 print(
@@ -390,31 +345,24 @@ def action_ports():
     RB.set_data("timeout_count", timeout_n)
     RB.set_data("error_count",   error_n)
 
-    print()
-    _pause_save("port_scan")
+    return True
 
 
 # ════════════════════════════════════════════════════════════════
 #  MODULE 5 — REVERSE DNS
 # ════════════════════════════════════════════════════════════════
 
-def action_rdns():
-    RB.clear()
-    RB.set_module("reverse_dns")
-    banner()
+def action_rdns(raw):
     _head("REVERSE DNS LOOKUP", C.YELLOW)
 
-    raw = _ask("IP address or CIDR  (e.g. 1.2.3.4  or  10.0.0.0/28)")
     try:
         ips, truncated = iter_hosts(raw, MAX_PTR)
     except ValueError:
         _err(f"Invalid IP or CIDR: {raw}")
-        _back()
-        return
+        return False
     if not ips:
         _err(f"Invalid IP or CIDR: {raw}")
-        _back()
-        return
+        return False
 
     print()
     if truncated:
@@ -427,9 +375,8 @@ def action_rdns():
     resolved = 0
     ptr_data = {}
 
-    for ip in ips:
-        rdns  = _reverse_dns(ip)
-        has   = rdns != "(no PTR)"
+    for ip, rdns in reverse_many(ips).items():
+        has   = rdns != NO_PTR
         rcol  = C.GREEN if has else C.DIM
         print(f"  {color(ip.ljust(20), C.CYAN)}{color(rdns, rcol)}")
         rb_print(f"  {ip:<20}{rdns}")
@@ -445,33 +392,15 @@ def action_rdns():
     RB.set_data("total",          len(ips))
     RB.set_data("ptr_records",    ptr_data)
 
-    print()
-    _pause_save("reverse_dns")
+    return True
 
 
 # ════════════════════════════════════════════════════════════════
 #  MODULE 6 — TRACEROUTE
 # ════════════════════════════════════════════════════════════════
 
-def action_trace():
-    RB.clear()
-    RB.set_module("traceroute")
-    banner()
+def action_trace(host, max_hops=20):
     _head("TRACEROUTE", C.YELLOW)
-
-    try:
-        raw  = _ask("Target hostname or IP")
-        host = _valid_host(raw)
-    except ValueError as e:
-        _err(str(e))
-        _back()
-        return
-
-    try:
-        max_hops = int(_ask("Max hops", default="20"))
-        max_hops = max(5, min(max_hops, 64))
-    except ValueError:
-        max_hops = 20
 
     print()
     _info(f"Tracing route to  {color(host, C.WHITE)}  (max {max_hops} hops) …")
@@ -510,13 +439,13 @@ def action_trace():
                     colored += color(token, C.YELLOW) + " "
                 else:
                     colored += color(token, C.WHITE) + " "
-            print(f"  {colored}")
+            print(f"  {colored}", flush=True)
             rb_print(f"  {line}")
         proc.wait()
 
     except FileNotFoundError:
-        _warn("traceroute command not found.")
-        _info("The traceroute command is not installed.")
+        _err("The traceroute command is not installed (package traceroute).")
+        return False
     except KeyboardInterrupt:
         if proc is not None:
             proc.terminate()
@@ -528,11 +457,11 @@ def action_trace():
     if trace_lines:
         card = route_card(trace_lines, _route_target(host))
         _print_route_card(card)
+        RB.set_data("target", host)
+        RB.set_data("hops", trace_lines)
         RB.set_data("route_card", card)
 
-    print()
-    print(SEP)
-    _pause_save("traceroute")
+    return True
 
 
 # ════════════════════════════════════════════════════════════════
@@ -540,9 +469,6 @@ def action_trace():
 # ════════════════════════════════════════════════════════════════
 
 def action_myinfo():
-    RB.clear()
-    RB.set_module("network_identity")
-    banner()
     _head("FULL NETWORK IDENTITY", C.YELLOW)
 
     # Local
@@ -555,14 +481,16 @@ def action_myinfo():
     rb_print(f"Hostname : {hostname}")
     rb_print(f"OS       : {platform.system()} {platform.release()}")
 
-    try:
-        local_ip = socket.gethostbyname(hostname)
-        rdns_l   = _reverse_dns(local_ip)
+    local_ip = local_address()
+    if local_ip:
+        rdns_l = reverse_dns(local_ip)
         _hit("Local IP",  local_ip, C.GREEN)
         _hit("Local PTR", rdns_l,   C.DIM)
         rb_print(f"Local IP : {local_ip}   PTR: {rdns_l}")
-    except Exception:
-        pass
+    else:
+        _warn("No network: this machine has no address for the outside.")
+    RB.set_data("hostname", hostname)
+    RB.set_data("local_ip", local_ip)
 
     # Public
     _head("PUBLIC", C.CYAN)
@@ -571,20 +499,18 @@ def action_myinfo():
     if pub_ip != "Unreachable":
         _hit("Public IP",  pub_ip, C.GREEN)
         _hit("Via",        src,    C.DIM)
-        rdns_p = _reverse_dns(pub_ip)
+        rdns_p = reverse_dns(pub_ip)
         _hit("Public PTR", rdns_p, C.DIM)
         rb_print(f"Public IP: {pub_ip}   PTR: {rdns_p}")
 
         _info("Fetching GeoIP …")
-        geo = _geo_ip(pub_ip)
-        if geo and "country_name" in geo:
-            for lbl, key in [("Country",  "country_name"),
-                              ("City",     "city"),
-                              ("ISP/Org",  "org"),
-                              ("Timezone", "timezone")]:
-                val = geo.get(key, "–")
-                _hit(lbl, val, C.CYAN)
-                rb_print(f"{lbl:<10}: {val}")
+        geo = geo_ip(pub_ip)
+        for lbl in ("Country", "City", "ISP / Org", "Timezone"):
+            if geo.get(lbl):
+                _hit(lbl, geo[lbl], C.CYAN)
+                rb_print(f"{lbl:<10}: {geo[lbl]}")
+        RB.set_data("public_ip", pub_ip)
+        RB.set_data("geo", geo)
     else:
         _warn("Could not determine public IP.")
 
@@ -599,34 +525,15 @@ def action_myinfo():
                     _hit("Nameserver", parts[1], C.CYAN)
                     rb_print(f"Nameserver: {parts[1]}")
 
-    print()
-    print(SEP)
-    _pause_save("network_identity")
+    return True
 
 
 # ════════════════════════════════════════════════════════════════
 #  MODULE 8 — PING HOST
 # ════════════════════════════════════════════════════════════════
 
-def action_ping():
-    RB.clear()
-    RB.set_module("ping")
-    banner()
+def action_ping(host, count=4):
     _head("PING HOST", C.YELLOW)
-
-    try:
-        raw  = _ask("Target hostname or IP")
-        host = _valid_host(raw)
-    except ValueError as e:
-        _err(str(e))
-        _back()
-        return
-
-    try:
-        count = int(_ask("Ping count", default="4"))
-        count = max(1, min(count, 50))
-    except ValueError:
-        count = 4
 
     print()
     _info(f"Pinging  {color(host, C.WHITE)}  × {count} …")
@@ -639,6 +546,8 @@ def action_ping():
                else ["ping", "-c", str(count), host])
 
     proc = None
+    lines = []
+    lines = []
     try:
         proc = subprocess.Popen(
             cmd,
@@ -647,9 +556,10 @@ def action_ping():
             text=True,
         )
         for line in proc.stdout:
-            line = line.rstrip()
+            line = printable(line.rstrip())
             if not line:
                 continue
+            lines.append(line)
             lower = line.lower()
             if "time=" in lower or "time<" in lower:
                 col_ = C.GREEN
@@ -663,42 +573,39 @@ def action_ping():
                 col_ = C.RED
             else:
                 col_ = C.WHITE
-            print(f"  {color(line, col_)}")
+            print(f"  {color(line, col_)}", flush=True)
             rb_print(f"  {line}")
         proc.wait()
 
     except FileNotFoundError:
-        _err("ping command not found.")
+        _err("The ping command is not installed (package iputils-ping).")
+        return False
     except KeyboardInterrupt:
         if proc is not None:
             proc.terminate()
         _warn("Ping interrupted.")
-    except Exception as e:
-        _err(str(e))
 
-    print()
-    print(SEP)
-    _pause_save("ping")
+    text   = "\n".join(lines)
+    counts = re.search(r"(\d+) packets transmitted, (\d+) (?:packets )?received", text)
+    times  = re.search(r"= ([\d.]+)/([\d.]+)/([\d.]+)", text)
+    RB.set_data("target", host)
+    if counts:
+        RB.set_data("sent", int(counts[1]))
+        RB.set_data("received", int(counts[2]))
+    if times:
+        RB.set_data("rtt_ms", dict(zip(("min", "avg", "max"), map(float, times.groups()))))
+    if not counts or not int(counts[2]):
+        _warn("No answer.")
+        return False
+    return True
 
 
 # ════════════════════════════════════════════════════════════════
 #  MODULE 9 — SSL / TLS CERTIFICATE INSPECTOR
 # ════════════════════════════════════════════════════════════════
 
-def action_ssl():
-    RB.clear()
-    RB.set_module("ssl_inspector")
-    banner()
+def action_ssl(host, port=443):
     _head("SSL / TLS CERTIFICATE INSPECTOR", C.YELLOW)
-
-    raw = _ask("Hostname  (e.g. owlsec.org)")
-    try:
-        host = _host_from_input(raw)
-        port = _clean_port(_ask("Port", default="443"), 443)
-    except ValueError as e:
-        _err(str(e))
-        _back()
-        return
 
     print()
     _info(f"Connecting to  {color(host, C.WHITE)} : {color(str(port), C.CYAN)} …")
@@ -706,81 +613,60 @@ def action_ssl():
     rb_print(f"SSL Check: {host}:{port}\n")
 
     try:
-        ctx = ssl.create_default_context()
-        with socket.create_connection((host, port), timeout=12) as sock:
-            with ctx.wrap_socket(sock, server_hostname=host) as ssock:
-                cert   = ssock.getpeercert()
-                proto  = ssock.version()
-                cipher = ssock.cipher()
-
-        subject = dict(x[0] for x in cert.get("subject", []))
-        issuer  = dict(x[0] for x in cert.get("issuer",  []))
-
-        _head("CERTIFICATE", C.CYAN)
-        cert_fields = [
-            ("Common Name",  subject.get("commonName",        "–")),
-            ("Organization", subject.get("organizationName",  "–")),
-            ("Country",      subject.get("countryName",       "–")),
-            ("Issued By",    issuer.get("commonName",         "–")),
-            ("Issuer Org",   issuer.get("organizationName",   "–")),
-            ("Serial #",     str(cert.get("serialNumber",     "–"))),
-            ("Not Before",   cert.get("notBefore",            "–")),
-        ]
-        for lbl, val in cert_fields:
-            _hit(lbl, val, C.WHITE)
-            rb_print(f"{lbl:<14}: {val}")
-
-        # Expiry with color
-        not_after = cert.get("notAfter", "")
-        _hit("Not After", not_after, C.WHITE)
-        rb_print(f"Not After     : {not_after}")
-        try:
-            exp_dt    = datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z")
-            days_left = (exp_dt - datetime.utcnow()).days
-            ecol      = C.GREEN if days_left > 30 else C.YELLOW if days_left > 7 else C.RED
-            _hit("Days to Expiry", str(days_left), ecol)
-            rb_print(f"Days to Expiry: {days_left}")
-        except Exception:
-            pass
-
-        _head("TLS CONNECTION", C.CYAN)
-        tls_fields = [
-            ("Protocol",   proto or "–"),
-            ("Cipher",     cipher[0] if cipher else "–"),
-            ("Key Bits",   str(cipher[2]) if cipher else "–"),
-        ]
-        for lbl, val in tls_fields:
-            _hit(lbl, val, C.WHITE)
-            rb_print(f"{lbl:<14}: {val}")
-
-        # SANs
-        sans = cert.get("subjectAltName", [])
-        if sans:
-            _head("SUBJECT ALT NAMES", C.CYAN)
-            for typ, name in sans[:25]:
-                _hit(f"  {typ}", name, C.DIM)
-                rb_print(f"  SAN {typ}: {name}")
-
-        RB.set_data("host",     host)
-        RB.set_data("protocol", proto)
-        RB.set_data("cipher",   cipher[0] if cipher else None)
-        RB.set_data("sans",     [n for _, n in sans])
-        RB.set_data("cert",     {k: v for k, v in cert_fields})
-
-    except ssl.SSLCertVerificationError as e:
-        _err(f"Certificate verification failed: {e}")
-    except ssl.SSLError as e:
-        _err(f"SSL error: {e}")
+        facts = tls_facts(host, port)
     except ConnectionRefusedError:
         _err(f"Connection refused on port {port}.")
+        return False
     except socket.timeout:
         _err("Connection timed out.")
-    except Exception as e:
-        _err(f"Unexpected error: {e}")
+        return False
+    except (OSError, ValueError, IndexError) as e:
+        _err(f"No TLS certificate: {getattr(e, 'reason', None) or getattr(e, 'strerror', None) or e}")
+        return False
 
-    print()
-    print(SEP)
-    _pause_save("ssl_inspector")
+    cert, cipher = facts["cert"], facts["cipher"]
+    days_left = (cert["not_after"] - datetime.now(timezone.utc)).days
+    _head("CERTIFICATE", C.CYAN)
+    cert_fields = [
+        ("Common Name",  cert["subject"].get("CN", "–")),
+        ("Organization", cert["subject"].get("O",  "–")),
+        ("Country",      cert["subject"].get("C",  "–")),
+        ("Issued By",    cert["issuer"].get("CN",  "–")),
+        ("Issuer Org",   cert["issuer"].get("O",   "–")),
+        ("Serial #",     cert["serial"]),
+        ("Public Key",   cert["key"]),
+        ("Signature",    cert["signature"]),
+        ("Not Before",   cert["not_before"].strftime("%Y-%m-%d %H:%M UTC")),
+        ("Not After",    cert["not_after"].strftime("%Y-%m-%d %H:%M UTC")),
+    ]
+    for lbl, val in cert_fields:
+        _hit(lbl, val, C.WHITE)
+        rb_print(f"{lbl:<14}: {val}")
+    _hit("Days to Expiry", str(days_left), C.GREEN if days_left > 30 else C.YELLOW if days_left > 7 else C.RED)
+    rb_print(f"Days to Expiry: {days_left}")
+    trust = facts["problem"] or "valid, issued by a known authority"
+    _hit("Trust", trust, C.RED if facts["problem"] else C.GREEN)
+    rb_print(f"Trust         : {trust}")
+
+    _head("TLS CONNECTION", C.CYAN)
+    for lbl, val in (("Protocol", facts["protocol"] or "–"), ("Cipher", cipher[0] if cipher else "–"),
+                     ("Key Bits", str(cipher[2]) if cipher else "–")):
+        _hit(lbl, val, C.WHITE)
+        rb_print(f"{lbl:<14}: {val}")
+    if cert["san"]:
+        _head("SUBJECT ALT NAMES", C.CYAN)
+        for name in cert["san"]:
+            _hit("  " + name.split(":", 1)[0], name.split(":", 1)[1], C.DIM)
+            rb_print(f"  SAN {name}")
+    RB.set_data("host",     host)
+    RB.set_data("protocol", facts["protocol"])
+    RB.set_data("cipher",   cipher[0] if cipher else None)
+    RB.set_data("sans",     [n.split(":", 1)[1] for n in cert["san"]])
+    RB.set_data("cert",     dict(cert_fields))
+    RB.set_data("days_left", days_left)
+    RB.set_data("trusted",  not facts["problem"])
+    RB.set_data("problem",  facts["problem"])
+    return True
 
 
 # ════════════════════════════════════════════════════════════════
@@ -798,58 +684,85 @@ _SEC_HEADERS = {
     "cross-origin-resource-policy",
 }
 
-def action_http_headers():
-    RB.clear()
-    RB.set_module("http_headers")
-    banner()
+def _open_page(host, port, path, scheme, trusted=True):
+    """(connection, response, certificate is trusted). HEAD first; some
+    servers know only GET."""
+    for method in ("HEAD", "GET"):
+        while True:
+            if scheme == "https":
+                ctx = ssl.create_default_context()
+                if not trusted:
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
+                conn = http.client.HTTPSConnection(host, port, context=ctx, timeout=12)
+            else:
+                conn = http.client.HTTPConnection(host, port, timeout=12)
+            try:
+                conn.request(method, path, headers={
+                    "User-Agent": f"{TOOL}/{VERSION}",
+                    "Accept":     "*/*",
+                    "Connection": "close",
+                })
+                resp = conn.getresponse()
+                break
+            except ssl.SSLCertVerificationError:
+                conn.close()
+                trusted = False
+        if method == "GET" or resp.status not in (400, 403, 404, 405, 501):
+            break
+        conn.close()
+    return conn, resp, trusted
+
+
+def action_http_headers(raw):
     _head("HTTP HEADER INSPECTOR", C.YELLOW)
 
-    raw = _ask("URL or hostname  (e.g. https://owlsec.org)")
     try:
         url, host, port, path, scheme = _http_request_target(raw)
     except ValueError as e:
         _err(str(e))
-        _back()
-        return
+        return False
 
     print()
-    _info(f"Sending HEAD request to  {color(url, C.WHITE)} …")
+    _info(f"Asking  {color(url, C.WHITE)} …")
     print()
     rb_print(f"URL: {url}\n")
-
     conn = None
     try:
-        if scheme == "https":
-            ctx  = ssl.create_default_context()
-            conn = http.client.HTTPSConnection(host, port,
-                                               context=ctx, timeout=12)
+        trusted = True
+        for _ in range(6):
+            conn, resp, trusted = _open_page(host, port, path, scheme, trusted)
+            place = resp.getheader("Location")
+            if resp.status not in (301, 302, 303, 307, 308) or not place:
+                break
+            # the headers that protect a visitor are those of the last page
+            conn.close()
+            url, host, port, path, scheme = _http_request_target(urllib.parse.urljoin(url, place))
+            _info(f"{resp.status} → {color(printable(url), C.WHITE)}")
+            rb_print(f"Redirect {resp.status}: {printable(url)}")
         else:
-            conn = http.client.HTTPConnection(host, port, timeout=12)
-
-        conn.request("HEAD", path, headers={
-            "User-Agent": f"{TOOL}/{VERSION}",
-            "Accept":     "*/*",
-            "Connection": "close",
-        })
-        resp = conn.getresponse()
-
+            raise ValueError("more than 5 redirects")
+        if not trusted:
+            _warn("The certificate of this site is not trusted.")
+            rb_print("Certificate: not trusted")
         # Status
         _head("RESPONSE STATUS", C.CYAN)
         s_col = (C.GREEN  if resp.status < 300 else
                  C.YELLOW if resp.status < 400 else C.RED)
         _hit("Status Code", str(resp.status), s_col)
-        _hit("Reason",      resp.reason or "–", C.WHITE)
-        rb_print(f"Status: {resp.status} {resp.reason}")
+        _hit("Reason",      printable(resp.reason or "–"), C.WHITE)
+        rb_print(f"Status: {resp.status} {printable(resp.reason)}")
 
         # Headers
         _head("ALL HEADERS", C.CYAN)
         headers_dict = {}
         for hdr, val in resp.getheaders():
+            hdr, val = printable(hdr), printable(val)
             hdr_l = hdr.lower()
             col_  = C.LIME if hdr_l in _SEC_HEADERS else C.WHITE
             _hit(hdr, val[:80], col_)
             rb_print(f"{hdr}: {val}")
-            headers_dict[hdr] = val
+            headers_dict[hdr] = f"{headers_dict[hdr]}, {val}" if hdr in headers_dict else val
 
         # Security assessment
         _head("SECURITY HEADERS ASSESSMENT", C.CYAN)
@@ -875,18 +788,14 @@ def action_http_headers():
         RB.set_data("sec_missing",  missing)
         RB.set_data("sec_score",    score)
 
-    except Exception as e:
-        _err(f"HTTP error: {e}")
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        _err(f"HTTP error: {e or type(e).__name__}")
+        return False
     finally:
         if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            conn.close()
 
-    print()
-    print(SEP)
-    _pause_save("http_headers")
+    return True
 
 
 # ════════════════════════════════════════════════════════════════
@@ -901,32 +810,21 @@ _WHOIS_IMPORTANT = {
     "organization", "address", "phone", "email",
 }
 
-def action_whois():
-    RB.clear()
-    RB.set_module("whois")
-    banner()
+def action_whois(target):
     _head("WHOIS LOOKUP", C.YELLOW)
-
-    raw = _ask("Domain or IP address")
-    try:
-        target = _clean_target(raw)
-    except ValueError as e:
-        _err(str(e))
-        _back()
-        return
 
     print()
     _info(f"Running WHOIS for  {color(target, C.WHITE)} …")
     print()
     rb_print(f"WHOIS: {target}\n")
 
-    result = _run(["whois", target], timeout=30)
-    if not result:
-        _err("whois returned no data or is not installed.")
-        _info("The whois command is not installed.")
-        _back()
-        return
-
+    try:
+        server, result = whois(target)
+    except (OSError, UnicodeError) as e:
+        _err(f"WHOIS: {e}")
+        return False
+    _hit("Asked", server, C.DIM)
+    rb_print(f"Server: {server}\n")
     for line in result.splitlines():
         ls = line.strip()
         if not ls or ls.startswith("%") or ls.startswith("#"):
@@ -938,37 +836,30 @@ def action_whois():
             col_ = C.WHITE
         else:
             col_ = C.DIM
-        print(f"  {color(ls[:82], col_)}")
-        rb_print(f"  {ls[:82]}")
+        print(f"  {color(ls, col_)}")
+        rb_print(f"  {ls}")
 
     RB.set_data("target",    target)
-    RB.set_data("raw_whois", result[:6000])
+    RB.set_data("server",    server)
+    RB.set_data("raw_whois", result)
 
-    print()
-    print(SEP)
-    _pause_save("whois")
+    return True
 
 
 # ════════════════════════════════════════════════════════════════
 #  MODULE 12 — SUBNET / CIDR CALCULATOR
 # ════════════════════════════════════════════════════════════════
 
-def action_subnet():
-    RB.clear()
-    RB.set_module("subnet_calculator")
-    banner()
+def action_subnet(raw):
     _head("SUBNET / CIDR CALCULATOR", C.YELLOW)
 
-    raw = _ask("CIDR notation  (e.g. 192.168.1.0/24  or  10.0.0.0/8)")
-    print()
     rb_print(f"Input: {raw}\n")
 
     try:
         facts = network_facts(raw)
     except ValueError as e:
         _err(f"Invalid CIDR: {e}")
-        _back()
-        return
+        return False
 
     net     = facts["net"]
     is_v6   = facts["is_v6"]
@@ -1012,8 +903,8 @@ def action_subnet():
             if i >= 8:
                 _info("… (truncated at 8 subnets)")
                 break
-            sub_hosts = subnet.num_addresses - 2
-            _hit(f"  Subnet {i+1}", f"{subnet}  ({sub_hosts} usable hosts)", C.CYAN)
+            sub_hosts = network_facts(str(subnet))["usable"]
+            _hit(f"  Subnet {i+1}", f"{subnet}  ({sub_hosts:,} usable hosts)", C.CYAN)
             rb_print(f"  Subnet {i+1}: {subnet}  ({sub_hosts} usable)")
 
     RB.set_data("network",      str(net))
@@ -1021,9 +912,7 @@ def action_subnet():
     RB.set_data("usable_hosts", n_hosts)
     RB.set_data("type",         _net_type(net))
 
-    print()
-    print(SEP)
-    _pause_save("subnet_calculator")
+    return True
 
 
 # ════════════════════════════════════════════════════════════════
@@ -1058,20 +947,8 @@ _BANNER_HINTS = [
     ("windows",     "OS Hint",     "Windows Server"),
 ]
 
-def action_banner_grab():
-    RB.clear()
-    RB.set_module("banner_grab")
-    banner()
+def action_banner_grab(host, port=22):
     _head("SERVICE BANNER GRAB", C.YELLOW)
-
-    try:
-        raw  = _ask("Target hostname or IP")
-        host = _valid_host(raw)
-        port = _clean_port(_ask("Port", default="22"), 22)
-    except ValueError as e:
-        _err(str(e))
-        _back()
-        return
 
     print()
     _info(f"Connecting to  {color(host, C.WHITE)} : {color(str(port), C.CYAN)} …")
@@ -1080,43 +957,38 @@ def action_banner_grab():
 
     try:
         s = socket.create_connection((host, port), timeout=10)
+        if port in (443, 465, 636, 853, 990, 993, 995, 8443):
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            s = ctx.wrap_socket(s, server_hostname=host)
         s.settimeout(5)
         banner_data = b""
-
         try:
-            if port in (80, 8080, 8000):
+            if port in (80, 8080, 8000, 443, 8443):
                 s.sendall(
                     b"HEAD / HTTP/1.1\r\nHost: " +
                     host.encode() +
                     b"\r\nConnection: close\r\n\r\n"
                 )
-            elif port in (443, 8443):
-                # Try HTTPS upgrade probe
-                s.sendall(
-                    b"HEAD / HTTP/1.1\r\nHost: " +
-                    host.encode() +
-                    b"\r\nConnection: close\r\n\r\n"
-                )
-            elif port in (21, 25, 110, 143, 389, 3306):
+            elif port in (21, 22, 25, 110, 143, 389, 465, 587, 993, 995, 3306):
                 pass  # receive greeting only
             else:
                 s.sendall(b"\r\n")
-
-            while True:
+            while len(banner_data) <= 8192:
                 chunk = s.recv(2048)
                 if not chunk:
                     break
                 banner_data += chunk
-                if len(banner_data) > 8192:
-                    break
-        except socket.timeout:
+                s.settimeout(1.5)       # the rest, if any, follows at once
+        except OSError:
             pass
         finally:
             s.close()
 
         if banner_data:
             _head("RAW BANNER", C.CYAN)
-            decoded = banner_data.decode("utf-8", errors="replace")
+            decoded = "\n".join(printable(x) for x in banner_data.decode("utf-8", errors="replace").splitlines())
             shown = 0
             for line in decoded.splitlines()[:40]:
                 if line.strip():
@@ -1132,7 +1004,7 @@ def action_banner_grab():
             lower   = decoded.lower()
             found   = []
             for sig, category, name in _BANNER_HINTS:
-                if sig in lower:
+                if re.search(rf"\b{re.escape(sig)}", lower):
                     _hit(category, name, C.CYAN)
                     rb_print(f"  {category}: {name}")
                     found.append({"category": category, "name": name})
@@ -1142,43 +1014,39 @@ def action_banner_grab():
             RB.set_data("hints",    found)
         else:
             _warn("Port is open but returned no banner data.")
+        RB.set_data("target", host)
+        RB.set_data("port", port)
 
     except socket.timeout:
         _err("Connection timed out.")
+        return False
     except ConnectionRefusedError:
         _err(f"Port {port} is closed / refused.")
-    except Exception as e:
+        return False
+    except OSError as e:
         _err(f"Error: {e}")
+        return False
 
-    print()
-    print(SEP)
-    _pause_save("banner_grab")
+    return True
 
 
 # ════════════════════════════════════════════════════════════════
 #  MODULE 14 — PING SWEEP
 # ════════════════════════════════════════════════════════════════
 
-def action_ping_sweep():
-    RB.clear()
-    RB.set_module("ping_sweep")
-    banner()
+def action_ping_sweep(raw):
     _head("PING SWEEP", C.YELLOW)
 
-    raw = _ask("CIDR subnet  (e.g. 192.168.1.0/24)")
-    print()
 
     try:
         hosts, truncated = iter_hosts(raw, MAX_SWEEP)
         net = ipaddress.ip_network(raw.strip(), strict=False)
     except ValueError as e:
         _err(f"Invalid CIDR: {e}")
-        _back()
-        return
+        return False
     if not hosts:
         _err(f"Invalid CIDR: {raw}")
-        _back()
-        return
+        return False
     if truncated:
         _warn(f"Stopped at {MAX_SWEEP} hosts.")
 
@@ -1187,33 +1055,25 @@ def action_ping_sweep():
     print()
     rb_print(f"Ping sweep: {net}  ({len(hosts)} hosts)\n")
 
-    up_hosts = []
-    is_win   = platform.system() == "Windows"
+    if not shutil.which("ping"):
+        _err("The ping command is not installed (package iputils-ping).")
+        return False
 
     def _ping_one(ip_str):
-        if is_win:
-            cmd = ["ping", "-n", "1", "-w", "500", ip_str]
-        else:
-            cmd = ["ping", "-c", "1", "-W", "1", ip_str]
         try:
-            r = subprocess.run(cmd, capture_output=True, timeout=3)
-            return r.returncode == 0
-        except Exception:
+            return subprocess.run(["ping", "-c", "1", "-W", "1", ip_str], stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=3).returncode == 0
+        except subprocess.TimeoutExpired:
             return False
 
-    with ThreadPoolExecutor(max_workers=50) as ex:
-        fts = {ex.submit(_ping_one, str(h)): str(h) for h in hosts}
-        for fut in as_completed(fts):
-            ip_str = fts[fut]
-            alive  = fut.result()
-            if alive:
-                rdns = _reverse_dns(ip_str)
-                print(f"  {color('[UP]', C.GREEN + C.BOLD)}  "
-                      f"{color(ip_str.ljust(18), C.CYAN)}"
-                      f"{color(rdns, C.DIM)}")
-                rb_print(f"[UP]  {ip_str:<18}{rdns}")
-                up_hosts.append(ip_str)
-
+    with cancelling_pool(50) as ex:
+        alive = list(ex.map(_ping_one, hosts))
+    up_hosts = [h for h, up in zip(hosts, alive) if up]
+    for ip_str, rdns in reverse_many(up_hosts).items():
+        print(f"  {color('[UP]', C.GREEN + C.BOLD)}  "
+              f"{color(ip_str.ljust(18), C.CYAN)}"
+              f"{color(rdns, C.DIM)}")
+        rb_print(f"[UP]  {ip_str:<18}{rdns}")
     print()
     print(SEP)
     _ok(f"Hosts up: {color(str(len(up_hosts)), C.GREEN)} / {len(hosts)}")
@@ -1222,5 +1082,4 @@ def action_ping_sweep():
     RB.set_data("up_hosts",  up_hosts)
     RB.set_data("total",     len(hosts))
 
-    print()
-    _pause_save("ping_sweep")
+    return True

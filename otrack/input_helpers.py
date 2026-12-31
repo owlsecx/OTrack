@@ -16,7 +16,9 @@ def _ask(prompt: str, required: bool = True, default: str = "") -> str:
                         color(": ", C.CYAN)).strip()
         except EOFError:
             print()
-            return default if default else ""
+            if default or not required:
+                return default
+            raise ValueError("no input") from None
         if raw:
             return raw
         if default:
@@ -48,8 +50,8 @@ def _valid_host(raw: str) -> str:
     host = _clean_target(raw)
     try:
         socket.getaddrinfo(host, None)
-    except socket.gaierror:
-        raise ValueError(f"Cannot resolve: {host}")
+    except (socket.gaierror, UnicodeError):
+        raise ValueError(f"Cannot resolve: {host}") from None
     return host
 
 
@@ -107,7 +109,7 @@ def _route_target(host: str) -> str:
         pass
     try:
         infos = socket.getaddrinfo(text, None, socket.AF_INET)
-    except socket.gaierror:
+    except (socket.gaierror, UnicodeError):
         return ""
     if not infos:
         return ""
@@ -116,7 +118,7 @@ def _route_target(host: str) -> str:
 
 def _parse_ports(raw: str) -> list:
     """Parse comma-sep list with optional dash ranges.
-    Examples: 22,80,443  |  1-1024  |  80,443,8000-9000
+    Examples: 22,80,443  |  1-500  |  80,443,8000-8100
     """
     ports, seen = [], set()
 
@@ -153,12 +155,3 @@ def _parse_ports(raw: str) -> list:
         raise ValueError(
             f"Too many ports ({len(ports)}). Maximum is {MAX_PORTS}.")
     return sorted(ports)
-
-
-def _back():
-    """Quick return-to-menu on error."""
-    print()
-    try:
-        input(color("  [↩] Press Enter to return to main menu…", C.YELLOW))
-    except EOFError:
-        print()

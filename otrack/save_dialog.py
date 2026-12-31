@@ -1,6 +1,6 @@
 
 
-from .deps import datetime
+from .deps import Path, datetime
 from .network_helpers import _write_private, default_report_dir, resolve_report_dir, safe_name
 from .results import RB
 from .ui import C, SEP, _err, _info, _ok, color, strip_ansi
@@ -8,6 +8,20 @@ from .ui import C, SEP, _err, _info, _ok, color, strip_ansi
 # ════════════════════════════════════════════════════════════════
 #  SAVE DIALOG — shown after every action
 # ════════════════════════════════════════════════════════════════
+
+def save_as(name: str) -> bool:
+    """Write the last result; the ending of the name decides the format."""
+    path = Path(name).expanduser()
+    body = {".txt": RB.to_txt, ".json": RB.to_json, ".html": RB.to_html}[path.suffix.lower()]()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+    except OSError as e:
+        _err(f"Not saved: {e}")
+        return False
+    _ok(f"Saved → {color(str(path), C.CYAN)}")
+    return True
+
 
 def _save_dialog(module: str):
     """Interactive prompt: choose format, directory, filename, then write."""
@@ -94,7 +108,7 @@ def _save_dialog(module: str):
             _write_private(path, bodies[fmt]())
             _ok(f"Saved → {color(str(path), C.CYAN)}")
             saved.append(str(path))
-        except Exception as e:
+        except OSError as e:
             _err(f"Failed to write {fmt.upper()}: {e}")
 
     if saved:

@@ -24,14 +24,20 @@ class C:
     PINK    = "\033[38;5;213m"
     GOLD    = "\033[38;5;220m"
 
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
 def color(text, clr):
-    return clr + str(text) + C.RESET
+    return clr + str(text) + C.RESET if USE_COLOR else str(text)
+
+def printable(text):
+    """Text from the network without control characters."""
+    return "".join(ch if ch.isprintable() or ch == "\t" else "?" for ch in str(text))
 
 def strip_ansi(text):
     return re.sub(r'\033\[[0-9;]*m', '', str(text))
 
 def clear():
-    if os.environ.get("OTRACK_NO_CLEAR"):
+    if os.environ.get("OTRACK_NO_CLEAR") or not sys.stdout.isatty():
         return
     if os.name == "nt":
         os.system("cls")

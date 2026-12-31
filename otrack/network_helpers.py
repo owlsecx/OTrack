@@ -1,7 +1,7 @@
 
 
-from .deps import HAVE_REQUESTS, Path, _req, _urllib, ipaddress, json, os, re, socket, subprocess
-from .constants_app import TOOL, VERSION
+from .deps import Path, ipaddress, os, re, socket, subprocess
+from .lookups import fetch
 from .results import rb_print
 from .ui import C, _head, _hit, _info
 
@@ -13,7 +13,6 @@ _IP_PROVIDERS = [
     ("https://api.ipify.org",        "ipify"),
     ("https://ifconfig.me/ip",       "ifconfig.me"),
     ("https://icanhazip.com",        "icanhazip"),
-    ("https://api4.my-ip.io/ip",     "my-ip.io"),
     ("https://checkip.amazonaws.com","amazonaws"),
     ("https://ipecho.net/plain",     "ipecho.net"),
 ]
@@ -23,37 +22,32 @@ def _get_public_ip() -> tuple:
     """Return (ip_str, source_name). Falls back through multiple providers."""
     for url, src in _IP_PROVIDERS:
         try:
-            if HAVE_REQUESTS:
-                r  = _req.get(url, timeout=6,
-                              headers={"User-Agent": f"{TOOL}/{VERSION}"})
-                ip = r.text.strip()
-            else:
-                req = _urllib.Request(
-                    url, headers={"User-Agent": f"{TOOL}/{VERSION}"})
-                with _urllib.urlopen(req, timeout=6) as resp:
-                    ip = resp.read().decode().strip()
-            # Validate it's a real IPv4
-            socket.inet_aton(ip)
-            return ip, src
-        except Exception:
+            return str(ipaddress.ip_address(fetch(url, 6).strip())), src
+        except (OSError, ValueError):
             continue
     return "Unreachable", "none"
 
 
-def _geo_ip(ip: str) -> dict:
-    """GeoIP via ipapi.co — no API key required."""
-    try:
-        url = f"https://ipapi.co/{ip}/json/"
-        if HAVE_REQUESTS:
-            r = _req.get(url, timeout=8,
-                         headers={"User-Agent": f"{TOOL}/{VERSION}"})
-            return r.json()
-        req = _urllib.Request(
-            url, headers={"User-Agent": f"{TOOL}/{VERSION}"})
-        with _urllib.urlopen(req, timeout=8) as resp:
-            return json.loads(resp.read().decode())
-    except Exception:
-        return {}
+def local_address() -> str:
+    """Address this machine uses for the outside; nothing is sent."""
+    for family, far in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as s:
+                s.connect((far, 9))
+                return s.getsockname()[0]
+        except OSError:
+            continue
+    return ""
+
+
+def neighbours() -> list:
+    """(address, MAC, interface, state) from the neighbour table."""
+    found = []
+    for line in _run(["ip", "neigh", "show"]).splitlines():
+        m = re.match(r"(\S+) dev (\S+)(?: lladdr (\S+))?.* (\S+)$", line.strip())
+        if m:
+            found.append((m[1], m[3] or "–", m[2], m[4]))
+    return found
 
 
 def _run(cmd: list, timeout: int = 15) -> str:
@@ -62,15 +56,8 @@ def _run(cmd: list, timeout: int = 15) -> str:
             cmd, text=True,
             stderr=subprocess.DEVNULL,
             timeout=timeout).strip()
-    except Exception:
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return ""
-
-
-def _reverse_dns(ip: str) -> str:
-    try:
-        return socket.gethostbyaddr(ip)[0]
-    except Exception:
-        return "(no PTR)"
 
 
 def _service_name(port: int) -> str:
@@ -82,9 +69,8 @@ def _service_name(port: int) -> str:
 
 def _is_ipv4(s: str) -> bool:
     try:
-        socket.inet_aton(s)
-        return True
-    except Exception:
+        return ipaddress.ip_address(s).version == 4
+    except ValueError:
         return False
 
 
@@ -102,12 +88,20 @@ def _check_port(host: str, port: int, timeout: float) -> tuple:
         return port, "ERROR"
 
 
+_DOCUMENTATION = ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")
+
+
 def _net_type(net) -> str:
     na = net.network_address
-    if na.is_private:    return "Private"
+    # the special kinds first: Python counts some of them as private, too
     if na.is_loopback:   return "Loopback"
     if na.is_multicast:  return "Multicast"
     if na.is_link_local: return "Link-local"
+    if na.version == 4 and na in ipaddress.ip_network("100.64.0.0/10"):
+        return "Shared (carrier NAT)"
+    if any(na in ipaddress.ip_network(x) for x in _DOCUMENTATION if ipaddress.ip_network(x).version == na.version):
+        return "Documentation"
+    if na.is_private:    return "Private"
     if na.is_reserved:   return "Reserved"
     return "Public"
 
@@ -198,6 +192,11 @@ def network_facts(raw: str) -> dict:
         usable = 2
         first = str(net.network_address)
         last = str(net.network_address + 1)
+    elif is_v6:
+        # IPv6 has no broadcast address
+        usable = net.num_addresses
+        first = str(net.network_address)
+        last = str(net.broadcast_address)
     else:
         usable = net.num_addresses - 2
         first = str(net.network_address + 1)

@@ -90,7 +90,7 @@ def show_help():
         "After every module you are prompted to save output.",
         "  [1] TXT  — plain-text report",
         "  [2] JSON — structured machine-readable data",
-        "  [3] HTML — styled dark-theme browser report",
+        "  [3] HTML — one page for the browser",
         "  [4] ALL  — write all three formats at once",
         "  [0] Skip — discard and continue",
         "Default directory: ~/.local/share/otrack/reports",
@@ -105,8 +105,8 @@ def show_help():
     _htitle("PORT SCANNER SYNTAX", C.ORANGE)
     for ln in [
         "Comma-separated:   22,80,443",
-        "Dash ranges:       1-1024",
-        "Mixed:             80,443,8000-9000,27017",
+        "Dash ranges:       1-500",
+        "Mixed:             80,443,8000-8100,27017",
         f"Maximum ports:     {MAX_PORTS} per scan",
         f"Max threads:       {MAX_THREADS} concurrent",
     ]:
@@ -120,8 +120,8 @@ def show_help():
     for ln in [
         "Python 3.8+    (no required pip packages)",
         "traceroute     optional system command",
-        "whois          optional system command",
-        "Optional:      pip install requests",
+        "ping, ip, dig  usual system commands",
+        "Terminal use:  OTrack --help",
     ]:
         _hitem(ln, C.WHITE)
     _hline()
